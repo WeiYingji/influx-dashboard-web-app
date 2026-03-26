@@ -1,0 +1,207 @@
+version: "3.8"
+
+x-backend-base: &backend-base
+  build: .
+  working_dir: /app
+  ports:
+    - "4000:4000"
+  volumes:
+    - ./.env:/app/.env
+    - ./src:/app/src
+    - ./tsconfig.json:/app/tsconfig.json
+  environment:
+    - NODE_ENV=${NODE_ENV}
+    - INFLUXDB_URL=${INFLUXDB_URL}
+    - INFLUXDB_TOKEN=${INFLUXDB_TOKEN}
+    - INFLUXDB_ORG=${INFLUXDB_ORG}
+    - INFLUXDB_BUCKET=${INFLUXDB_BUCKET}
+    - JWT_SECRET=${JWT_SECRET}
+    - DB_HOST=${DB_HOST}
+    - DB_PORT=${DB_PORT}
+    - DB_USER=${DB_USER}
+    - DB_PASSWORD=${DB_PASSWORD}
+    - DB_NAME=${DB_NAME}
+    - GRAFANA_URL=${GRAFANA_URL}
+    - GRAFANA_DATASOURCE_NAME=${GRAFANA_DATASOURCE_NAME:-InfluxDB}
+    - GRAFANA_API_KEY=${GRAFANA_API_KEY}
+  restart: unless-stopped
+  depends_on:
+      mysql:
+        condition: service_healthy
+  networks:
+    influx-net:
+      aliases:
+        - backend
+
+services:
+  influxdb:
+    profiles:
+      - all-local
+    image: influxdb:2.7
+    ports:
+      - "8086:8086"
+    volumes:
+      - influxdb-data:/var/lib/influxdb2
+      - influxdb-config:/etc/influxdb2
+    environment:
+      - DOCKER_INFLUXDB_INIT_MODE=${DOCKER_INFLUXDB_INIT_MODE}
+      - DOCKER_INFLUXDB_INIT_USERNAME=${DOCKER_INFLUXDB_INIT_USERNAME}
+      - DOCKER_INFLUXDB_INIT_PASSWORD=${DOCKER_INFLUXDB_INIT_PASSWORD}
+      - DOCKER_INFLUXDB_INIT_ORG=${DOCKER_INFLUXDB_INIT_ORG}
+      - DOCKER_INFLUXDB_INIT_BUCKET=${DOCKER_INFLUXDB_INIT_BUCKET}
+      - DOCKER_INFLUXDB_INIT_ADMIN_TOKEN=${DOCKER_INFLUXDB_INIT_ADMIN_TOKEN}
+    healthcheck:
+      test: ["CMD", "influx", "ping"] # succeeds when the API is up
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - influx-net
+
+  grafana:
+    profiles:
+      - all-local
+      - remote-influx
+    image: grafana/grafana:9.5.3
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+    environment:
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER} #  official variables
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD} #  official variables
+      - GF_SECURITY_ALLOW_EMBEDDING=true
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
+    networks:
+      - influx-net
+
+  grafana-init:
+    profiles:
+      - all-local
+      - remote-influx
+    image: alpine:latest
+    depends_on:
+      grafana:
+        condition: service_started
+    environment:
+      - GRAFANA_URL=${GRAFANA_URL:-http://grafana:3000}
+      - GRAFANA_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}
+      - GRAFANA_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin}
+      - GRAFANA_SERVICE_ACCOUNT_NAME=${GRAFANA_SERVICE_ACCOUNT_NAME:-backend-service}
+      - GRAFANA_TOKEN_NAME=${GRAFANA_TOKEN_NAME:-backend-token}
+    volumes:
+      - ./scripts:/scripts:ro
+      - ./.env:/app/.env
+    command: |
+      sh -c '
+        echo "Installing curl and jq..." &&
+        apk add --no-cache curl jq &&
+        echo "Running Grafana token setup script..." &&
+        sh /scripts/setup-grafana-token.sh &&
+        echo "Grafana initialization completed successfully!"
+      '
+    restart: "no"
+    networks:
+      - influx-net
+
+  influxdb-init:
+    profiles:
+      - all-local
+    image: alpine:latest
+    depends_on:
+      influxdb:
+        condition: service_healthy
+    environment:
+      - INFLUXDB_URL=${INFLUXDB_URL:-http://influxdb:8086}
+      - DOCKER_INFLUXDB_INIT_USERNAME=${DOCKER_INFLUXDB_INIT_USERNAME:-admin}
+      - DOCKER_INFLUXDB_INIT_PASSWORD=${DOCKER_INFLUXDB_INIT_PASSWORD:-adminpassword}
+      - DOCKER_INFLUXDB_INIT_ORG=${DOCKER_INFLUXDB_INIT_ORG:-myorg}
+      - DOCKER_INFLUXDB_INIT_BUCKET=${DOCKER_INFLUXDB_INIT_BUCKET:-mybucket}
+      - DOCKER_INFLUXDB_INIT_ADMIN_TOKEN=${DOCKER_INFLUXDB_INIT_ADMIN_TOKEN}
+    volumes:
+      - ./scripts:/scripts:ro
+      - ./.env:/app/.env
+    command: |
+      sh -c '
+        echo "Installing curl and jq..." &&
+        apk add --no-cache curl jq &&
+        echo "Running InfluxDB token setup script..." &&
+        sh /scripts/setup-influxdb-token.sh &&
+        echo "InfluxDB initialization completed successfully!"
+      '
+    restart: "no"
+    networks:
+      - influx-net
+
+  mysql:
+    profiles:
+      - all-local
+      - remote-influx
+      - remote-influx-grafana
+    image: mysql:8.0
+    ports: ["3306:3306"]
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "mysqladmin",
+          "ping",
+          "-h",
+          "localhost",
+          "-u",
+          "${MYSQL_USER}",
+          "-p${MYSQL_PASSWORD}",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - influx-net
+
+  backend-all-local:
+    <<: *backend-base
+    profiles:
+      - all-local
+    depends_on:
+      mysql:
+        condition: service_healthy
+      influxdb-init:
+        condition: service_completed_successfully
+      grafana-init:
+        condition: service_completed_successfully
+
+  backend-remote-influx:
+    <<: *backend-base
+    profiles:
+      - remote-influx
+    depends_on:
+      mysql:
+        condition: service_healthy
+      grafana-init:
+        condition: service_completed_successfully
+
+  backend-remote-influx-grafana:
+    <<: *backend-base
+    profiles:
+      - remote-influx-grafana
+    depends_on:
+      mysql:
+        condition: service_healthy
+    
+volumes:
+  influxdb-data:
+  influxdb-config:
+  grafana-data:
+  mysql-data:
+
+networks:
+  influx-net:
+    driver: bridge
